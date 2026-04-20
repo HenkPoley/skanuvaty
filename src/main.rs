@@ -65,6 +65,9 @@ struct Args {
 
     #[clap(short, long, help = "If we should output a lot of log items or not")]
     verbose: bool,
+
+    #[clap(long, default_value_t = 3, help = "Maximum recursive subdomain depth from target.")]
+    max_recursion_depth: u8,
 }
 
 async fn get_hostname_ips(client: &mut AsyncClient, hostname: &str) -> Option<Vec<IpAddr>> {
@@ -231,6 +234,7 @@ async fn main() {
     println!("### Subdomains File: {:?}", args.subdomains_file);
     println!("### Output File: {:?}", args.output_file);
     println!("### Verbose: {:?}", args.verbose);
+    println!("### Max recursion depth: {:?}", args.max_recursion_depth);
     println!("######################");
 
     let target = args.target;
@@ -239,6 +243,7 @@ async fn main() {
     let subdomains_file = args.subdomains_file;
     let output_file = args.output_file;
     let verbose = args.verbose;
+    let max_recursion_depth = args.max_recursion_depth;
 
     let file_subdomains = fs::File::open(subdomains_file).expect("Couldn't read subdomains file");
     let reader = std::io::BufReader::new(file_subdomains);
@@ -263,7 +268,14 @@ async fn main() {
         }
         let found_for_base = brute_force_base(&base, &subdomains, dns_resolver, timeout, concurrency).await;
         for found in &found_for_base {
-            if !scanned_bases.contains(&found.name) {
+            let depth = found
+                .name
+                .trim_end_matches(&target)
+                .trim_end_matches('.')
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .count() as u8;
+            if depth < max_recursion_depth && !scanned_bases.contains(&found.name) {
                 pending_bases.push_back(found.name.clone());
             }
         }
