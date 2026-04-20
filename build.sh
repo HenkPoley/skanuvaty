@@ -13,6 +13,10 @@ else
   BIN_PATH="target/release/skanuvaty"
 fi
 
+if [ -f "${BIN_PATH}.exe" ]; then
+  BIN_PATH="${BIN_PATH}.exe"
+fi
+
 if command -v strip >/dev/null 2>&1; then
   strip "${BIN_PATH}" || true
 fi
