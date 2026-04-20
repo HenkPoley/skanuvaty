@@ -3,6 +3,7 @@ use std::fs;
 use std::str::FromStr;
 use std::io::prelude::*;
 use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
@@ -64,6 +65,20 @@ struct Args {
 
     #[clap(short, long, help = "If we should output a lot of log items or not")]
     verbose: bool,
+
+    #[clap(long, default_value_t = 10, help = "How many random labels to probe for wildcard DNS detection.")]
+    wildcard_probe_count: u8,
+
+    #[clap(long, help = "Continue scanning even when wildcard DNS is detected.")]
+    allow_wildcard: bool,
+}
+
+fn wildcard_probe_label(index: u8) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("skanuvaty-wildcard-{}-{:x}", index, nanos)
 }
 
 async fn get_hostname_ips(client: &mut AsyncClient, hostname: &str) -> Option<Vec<IpAddr>> {
@@ -136,6 +151,8 @@ async fn main() {
     println!("### Subdomains File: {:?}", args.subdomains_file);
     println!("### Output File: {:?}", args.output_file);
     println!("### Verbose: {:?}", args.verbose);
+    println!("### Wildcard probes: {:?}", args.wildcard_probe_count);
+    println!("### Allow wildcard: {:?}", args.allow_wildcard);
     println!("######################");
 
     let target = args.target;
@@ -144,6 +161,8 @@ async fn main() {
     let subdomains_file = args.subdomains_file;
     let output_file = args.output_file;
     let verbose = args.verbose;
+    let wildcard_probe_count = args.wildcard_probe_count;
+    let allow_wildcard = args.allow_wildcard;
 
     let file_subdomains = fs::File::open(subdomains_file).expect("Couldn't read subdomains file");
     let reader = std::io::BufReader::new(file_subdomains);
@@ -207,6 +226,24 @@ async fn main() {
     });
 
     let timeout = Duration::from_secs(1);
+
+    let wildcard_stream = UdpClientStream::<UdpSocket>::with_timeout(dns_resolver, timeout);
+    let wildcard_client = AsyncClient::connect(wildcard_stream);
+    let (mut wildcard_client, bg) = wildcard_client.await.expect("connection failed");
+    tokio::spawn(bg);
+
+    let mut wildcard_hits = 0u8;
+    for i in 0..wildcard_probe_count {
+        let probe_host = format!("{}.{}", wildcard_probe_label(i), target);
+        if get_hostname_ips(&mut wildcard_client, &probe_host).await.is_some() {
+            wildcard_hits += 1;
+        }
+    }
+
+    if wildcard_probe_count > 0 && wildcard_hits == wildcard_probe_count && !allow_wildcard {
+        println!("Wildcard DNS detected for {:?}. Aborting scan. Use --allow-wildcard to continue.", target);
+        return;
+    }
 
     // let found_subdomains = Arc::new(Mutex::new(vec![]));
 
