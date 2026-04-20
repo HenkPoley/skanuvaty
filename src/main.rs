@@ -62,6 +62,9 @@ struct Args {
     #[clap(short, long, default_value = "./skanuvaty.output.json", help = "Where to output the results to.")]
     output_file: String,
 
+    #[clap(long, help = "Optional NDJSON file to stream found subdomains during the scan.")]
+    stream_output_file: Option<String>,
+
     #[clap(short, long, help = "If we should output a lot of log items or not")]
     verbose: bool,
 }
@@ -135,6 +138,7 @@ async fn main() {
     println!("### Concurrency: {:?}", args.concurrency);
     println!("### Subdomains File: {:?}", args.subdomains_file);
     println!("### Output File: {:?}", args.output_file);
+    println!("### Stream Output File: {:?}", args.stream_output_file);
     println!("### Verbose: {:?}", args.verbose);
     println!("######################");
 
@@ -143,11 +147,13 @@ async fn main() {
     let concurrency = args.concurrency;
     let subdomains_file = args.subdomains_file;
     let output_file = args.output_file;
+    let stream_output_file = args.stream_output_file;
     let verbose = args.verbose;
 
     let file_subdomains = fs::File::open(subdomains_file).expect("Couldn't read subdomains file");
     let reader = std::io::BufReader::new(file_subdomains);
     let subdomains: Vec<String> = reader.lines().map(|l| l.expect("Couldn't read line")).collect();
+    let stream_writer = Arc::new(Mutex::new(stream_output_file.map(|path| std::fs::File::create(path).expect("Couldn't create stream output file"))));
 
     let (s, r): (Sender<String>, Receiver<String>) = UnboundedChannel();
 
@@ -217,6 +223,7 @@ async fn main() {
         let r = r.clone();
         let progress_send = progress_send.clone();
         let found_count_scan = Arc::clone(&found_count);
+        let stream_writer = Arc::clone(&stream_writer);
 
         let stream = UdpClientStream::<UdpSocket>::with_timeout(dns_resolver, timeout);
         let client = AsyncClient::connect(stream);
@@ -250,6 +257,14 @@ async fn main() {
                                         }
                                     }).collect()
                                 };
+                                {
+                                    let mut stream_writer = stream_writer.lock().await;
+                                    if let Some(writer) = stream_writer.as_mut() {
+                                        let json = serde_json::to_string(&subdomain).unwrap();
+                                        writer.write_all(json.as_bytes()).unwrap();
+                                        writer.write_all(b"\n").unwrap();
+                                    }
+                                }
                                 // let mut found_subdomains = found_subdomains.lock().unwrap();
                                 found_subdomains.push(subdomain);
                                 // drop(found_subdomains);
@@ -288,6 +303,13 @@ async fn main() {
     let found_subdomains: Vec<Subdomain> = awaited_handles.into_iter().map(|res| {
         res.unwrap()
     }).flatten().collect();
+
+    {
+        let mut stream_writer = stream_writer.lock().await;
+        if let Some(writer) = stream_writer.as_mut() {
+            writer.flush().unwrap();
+        }
+    }
 
     // let found_subdomains = found_subdomains.lock().unwrap();
 
