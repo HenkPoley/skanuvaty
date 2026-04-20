@@ -2,6 +2,7 @@ use std::net::{SocketAddr, IpAddr};
 use std::fs;
 use std::str::FromStr;
 use std::io::prelude::*;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use clap::Parser;
@@ -19,7 +20,7 @@ use tokio::net::UdpSocket;
 
 use indicatif::{ProgressBar, ProgressStyle};
 
-use serde::Serialize;
+use serde::{Serialize, Deserialize};
 
 // Domain structs
 #[derive(Debug, Clone, Serialize)]
@@ -43,6 +44,12 @@ struct Address {
     ip: IpAddr
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct CtrShEntry {
+    common_name: Option<String>,
+    name_value: Option<String>,
+}
+
 #[derive(Parser)]
 #[clap(author, version, about)]
 struct Args {
@@ -64,6 +71,48 @@ struct Args {
 
     #[clap(short, long, help = "If we should output a lot of log items or not")]
     verbose: bool,
+
+    #[clap(long, help = "Disable crt.sh pre-scan for certificate transparency hostnames")]
+    no_crtsh: bool,
+}
+
+async fn fetch_crtsh_hosts(target: &str) -> Vec<String> {
+    let url = format!("https://crt.sh/?q={}&output=json", target);
+    let client = reqwest::Client::new();
+    let mut delay = Duration::from_millis(250);
+
+    for attempt in 1..=5 {
+        let response = client.get(&url).send().await;
+        if let Ok(response) = response {
+            if response.status().is_success() {
+                if let Ok(entries) = response.json::<Vec<CtrShEntry>>().await {
+                    let mut hostnames = HashSet::new();
+                    for entry in entries {
+                        for field in [entry.common_name, entry.name_value] {
+                            if let Some(value) = field {
+                                for raw in value.lines() {
+                                    let hostname = raw.trim().trim_start_matches("*.");
+                                    if hostname.ends_with(target) && hostname != target {
+                                        hostnames.insert(hostname.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut hostnames: Vec<String> = hostnames.into_iter().collect();
+                    hostnames.sort();
+                    return hostnames;
+                }
+            }
+        }
+
+        if attempt < 5 {
+            tokio::time::sleep(delay).await;
+            delay *= 2;
+        }
+    }
+
+    vec![]
 }
 
 async fn get_hostname_ips(client: &mut AsyncClient, hostname: &str) -> Option<Vec<IpAddr>> {
@@ -136,6 +185,7 @@ async fn main() {
     println!("### Subdomains File: {:?}", args.subdomains_file);
     println!("### Output File: {:?}", args.output_file);
     println!("### Verbose: {:?}", args.verbose);
+    println!("### crt.sh pre-scan: {:?}", !args.no_crtsh);
     println!("######################");
 
     let target = args.target;
@@ -144,10 +194,12 @@ async fn main() {
     let subdomains_file = args.subdomains_file;
     let output_file = args.output_file;
     let verbose = args.verbose;
+    let no_crtsh = args.no_crtsh;
 
     let file_subdomains = fs::File::open(subdomains_file).expect("Couldn't read subdomains file");
     let reader = std::io::BufReader::new(file_subdomains);
     let subdomains: Vec<String> = reader.lines().map(|l| l.expect("Couldn't read line")).collect();
+    let crtsh_hosts = if no_crtsh { vec![] } else { fetch_crtsh_hosts(&target).await };
 
     let (s, r): (Sender<String>, Receiver<String>) = UnboundedChannel();
 
@@ -157,7 +209,8 @@ async fn main() {
         println!("# Subdomain enumeration with {} subdomains", subdomains.len())
     }
 
-    let progress = ProgressBar::new(subdomains.len() as u64);
+    let total_to_scan = subdomains.len() + crtsh_hosts.len();
+    let progress = ProgressBar::new(total_to_scan as u64);
 
     let style = ProgressStyle::default_bar();
     let style = style.template("{spinner:.red} [{elapsed_precise:.blue}] [{bar:30.cyan/blue}] {pos:.green}/{len:.green} ({eta:.yellow}) (Found: {msg})");
@@ -277,6 +330,9 @@ async fn main() {
     for subdomain in subdomains {
         // let host = format!("{}.{}", subdomain, target);
         let host = subdomain + "." + &target;
+        s.send(host).await.unwrap();
+    }
+    for host in crtsh_hosts {
         s.send(host).await.unwrap();
     }
     drop(s);
