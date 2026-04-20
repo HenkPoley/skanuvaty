@@ -2,12 +2,21 @@
 
 set -e
 
-# cross build --release --target x86_64-unknown-linux-gnu
-RUSTFLAGS="--cfg tokio_unstable" cross build --release --target x86_64-unknown-linux-musl
+TARGET="${TARGET:-x86_64-unknown-linux-musl}"
+BIN_PATH="target/${TARGET}/release/skanuvaty"
 
-# strip target/x86_64-unknown-linux-gnu/release/skanuvaty
-strip target/x86_64-unknown-linux-musl/release/skanuvaty
+if command -v cross >/dev/null 2>&1; then
+  RUSTFLAGS="--cfg tokio_unstable" cross build --release --target "${TARGET}"
+else
+  echo "cross not found; falling back to cargo build on host toolchain"
+  RUSTFLAGS="--cfg tokio_unstable" cargo build --release
+  BIN_PATH="target/release/skanuvaty"
+fi
 
-# upx --lzma target/x86_64-unknown-linux-gnu/release/skanuvaty
-upx --ultra-brute target/x86_64-unknown-linux-musl/release/skanuvaty
-# 764K
+if command -v strip >/dev/null 2>&1; then
+  strip "${BIN_PATH}" || true
+fi
+
+if command -v upx >/dev/null 2>&1; then
+  upx --ultra-brute "${BIN_PATH}" || true
+fi
