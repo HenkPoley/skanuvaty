@@ -62,6 +62,9 @@ struct Args {
     #[clap(short, long, default_value = "./skanuvaty.output.json", help = "Where to output the results to.")]
     output_file: String,
 
+    #[clap(long, default_value_t = 1000, help = "DNS query timeout in milliseconds.")]
+    dns_timeout_ms: u64,
+
     #[clap(short, long, help = "If we should output a lot of log items or not")]
     verbose: bool,
 }
@@ -135,6 +138,7 @@ async fn main() {
     println!("### Concurrency: {:?}", args.concurrency);
     println!("### Subdomains File: {:?}", args.subdomains_file);
     println!("### Output File: {:?}", args.output_file);
+    println!("### DNS timeout (ms): {:?}", args.dns_timeout_ms);
     println!("### Verbose: {:?}", args.verbose);
     println!("######################");
 
@@ -143,6 +147,7 @@ async fn main() {
     let concurrency = args.concurrency;
     let subdomains_file = args.subdomains_file;
     let output_file = args.output_file;
+    let dns_timeout_ms = args.dns_timeout_ms;
     let verbose = args.verbose;
 
     let file_subdomains = fs::File::open(subdomains_file).expect("Couldn't read subdomains file");
@@ -206,7 +211,7 @@ async fn main() {
         }
     });
 
-    let timeout = Duration::from_secs(1);
+    let timeout = Duration::from_millis(dns_timeout_ms);
 
     // let found_subdomains = Arc::new(Mutex::new(vec![]));
 
