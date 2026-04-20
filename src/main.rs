@@ -1,5 +1,6 @@
 use std::net::{SocketAddr, IpAddr};
 use std::fs;
+use std::collections::{HashSet, VecDeque};
 use std::str::FromStr;
 use std::io::prelude::*;
 use std::time::Duration;
@@ -121,6 +122,100 @@ async fn get_hostname_ips(client: &mut AsyncClient, hostname: &str) -> Option<Ve
     }
 }
 
+async fn brute_force_base(
+    base: &str,
+    subdomains: &[String],
+    dns_resolver: SocketAddr,
+    timeout: Duration,
+    concurrency: u8,
+) -> Vec<Subdomain> {
+    let (s, r): (Sender<String>, Receiver<String>) = UnboundedChannel();
+    let progress = ProgressBar::new(subdomains.len() as u64);
+
+    let style = ProgressStyle::default_bar();
+    let style = style.template("{spinner:.red} [{elapsed_precise:.blue}] [{bar:30.cyan/blue}] {pos:.green}/{len:.green} ({eta:.yellow}) (Found: {msg})");
+    let style = style.progress_chars("=> ");
+    progress.set_style(style);
+    progress.enable_steady_tick(100);
+    progress.set_draw_delta(1000);
+
+    let (progress_send, progress_receive): (Sender<&str>, Receiver<&str>) = UnboundedChannel();
+    let found_count = Arc::new(Mutex::new(0usize));
+
+    let found_count_progress = Arc::clone(&found_count);
+    tokio::spawn(async move {
+        loop {
+            match progress_receive.recv().await {
+                Ok("inc") => progress.inc(1),
+                Ok("finish") => {
+                    let count = found_count_progress.lock().await;
+                    progress.set_message(count.to_string());
+                    drop(count);
+                    progress.finish();
+                    progress_receive.close();
+                    break;
+                }
+                Ok("found") => {
+                    let count = found_count_progress.lock().await;
+                    progress.set_message(count.to_string());
+                    drop(count);
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+    });
+
+    let mut handles: Vec<tokio::task::JoinHandle<Vec<Subdomain>>> = vec![];
+
+    for _ in 0..concurrency {
+        let r = r.clone();
+        let progress_send = progress_send.clone();
+        let found_count_scan = Arc::clone(&found_count);
+
+        let stream = UdpClientStream::<UdpSocket>::with_timeout(dns_resolver, timeout);
+        let client = AsyncClient::connect(stream);
+        let (mut client, bg) = client.await.expect("connection failed");
+        tokio::spawn(bg);
+
+        let handle = tokio::spawn(async move {
+            let mut found_subdomains: Vec<Subdomain> = vec![];
+            loop {
+                match r.recv().await {
+                    Ok(host) => {
+                        let res = get_hostname_ips(&mut client, &host).await;
+                        if let Some(ips) = res {
+                            let mut found_count = found_count_scan.lock().await;
+                            *found_count += 1;
+                            progress_send.send("found").await.unwrap();
+
+                            found_subdomains.push(Subdomain {
+                                name: host,
+                                addresses: ips.into_iter().map(|ip| Address { ip }).collect(),
+                            });
+                        }
+                        progress_send.send("inc").await.unwrap();
+                    }
+                    Err(_) => break,
+                }
+            }
+            found_subdomains
+        });
+        handles.push(handle);
+    }
+
+    for subdomain in subdomains {
+        let host = format!("{}.{}", subdomain, base);
+        s.send(host).await.unwrap();
+    }
+    drop(s);
+
+    let awaited_handles = join_all(handles).await;
+    progress_send.send("finish").await.unwrap();
+
+    awaited_handles.into_iter().map(|res| res.unwrap()).flatten().collect()
+}
+
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -149,147 +244,31 @@ async fn main() {
     let reader = std::io::BufReader::new(file_subdomains);
     let subdomains: Vec<String> = reader.lines().map(|l| l.expect("Couldn't read line")).collect();
 
-    let (s, r): (Sender<String>, Receiver<String>) = UnboundedChannel();
-
-
     if verbose {
         println!("# Starting scan of {}", target);
         println!("# Subdomain enumeration with {} subdomains", subdomains.len())
     }
 
-    let progress = ProgressBar::new(subdomains.len() as u64);
+    let timeout = Duration::from_secs(1);
+    let mut found_subdomains: Vec<Subdomain> = vec![];
+    let mut scanned_bases: HashSet<String> = HashSet::new();
+    let mut pending_bases: VecDeque<String> = VecDeque::from([target.clone()]);
 
-    let style = ProgressStyle::default_bar();
-    let style = style.template("{spinner:.red} [{elapsed_precise:.blue}] [{bar:30.cyan/blue}] {pos:.green}/{len:.green} ({eta:.yellow}) (Found: {msg})");
-    let style = style.progress_chars("=> ");
-
-    progress.set_style(style);
-
-    progress.enable_steady_tick(100);
-    progress.set_draw_delta(1000);
-
-    let (progress_send, progress_receive): (Sender<&str>, Receiver<&str>) = UnboundedChannel();
-
-    let found_count = Arc::new(Mutex::new(0));
-
-    let found_count_progress = Arc::clone(&found_count);
-    tokio::spawn(async move {
-        loop {
-            match progress_receive.recv().await {
-                Ok(res) => {
-                    match res {
-                        "inc" => {
-                            progress.inc(1);
-                        },
-                        "finish" => {
-                            let count = found_count_progress.lock().await;
-                            progress.set_message(count.to_string());
-                            drop(count);
-
-                            progress.finish();
-                            progress_receive.close();
-                            break
-                        },
-                        "found" => {
-                            let count = found_count_progress.lock().await;
-                            progress.set_message(count.to_string());
-                            drop(count)
-                        },
-                        _ => {
-                        }
-                    }
-                },
-                Err(_err) => {
-                    // progress.finish();
-                }
+    while let Some(base) = pending_bases.pop_front() {
+        if !scanned_bases.insert(base.clone()) {
+            continue;
+        }
+        if verbose {
+            println!("# Recursive scan base: {}", base);
+        }
+        let found_for_base = brute_force_base(&base, &subdomains, dns_resolver, timeout, concurrency).await;
+        for found in &found_for_base {
+            if !scanned_bases.contains(&found.name) {
+                pending_bases.push_back(found.name.clone());
             }
         }
-    });
-
-    let timeout = Duration::from_secs(1);
-
-    // let found_subdomains = Arc::new(Mutex::new(vec![]));
-
-    // let mut handles: Vec<tokio::task::JoinHandle<_>> = vec![];
-    let mut handles: Vec<tokio::task::JoinHandle<Vec<Subdomain>>> = vec![];
-
-    for _ in 0..concurrency {
-        let r = r.clone();
-        let progress_send = progress_send.clone();
-        let found_count_scan = Arc::clone(&found_count);
-
-        let stream = UdpClientStream::<UdpSocket>::with_timeout(dns_resolver, timeout);
-        let client = AsyncClient::connect(stream);
-        let (mut client, bg) = client.await.expect("connection failed");
-        tokio::spawn(bg);
-
-        // let found_subdomains = Arc::clone(&found_subdomains);
-
-        let handle = tokio::spawn(async move {
-            let mut found_subdomains: Vec<Subdomain> = vec![];
-            loop {
-                let res = r.recv().await;
-                // let res = r.try_recv();
-                match res {
-                    Ok(host) => {
-                        // if verbose {
-                        //     println!("checking {}", host);
-                        // }
-                        let res = get_hostname_ips(&mut client, &host).await;
-                        match res {
-                            Some(ips) => {
-                                let mut found_count = found_count_scan.lock().await;
-                                *found_count += 1;
-                                progress_send.send("found").await.unwrap();
-
-                                let subdomain = Subdomain {
-                                    name: host.clone(),
-                                    addresses: ips.into_iter().map(|ip| {
-                                        Address {
-                                            ip
-                                        }
-                                    }).collect()
-                                };
-                                // let mut found_subdomains = found_subdomains.lock().unwrap();
-                                found_subdomains.push(subdomain);
-                                // drop(found_subdomains);
-                                // recurse the enumeration
-                                // for subdomain in subdomains {
-                                //     let host = format!("{}.{}", subdomain, host);
-                                //     s.send(host).await.unwrap();
-                                // }
-                                // drop(s);
-                            },
-                            None => {}
-                        }
-                        progress_send.send("inc").await.unwrap();
-                    },
-                    Err(_) => {
-                        break;
-                    }
-                }
-            }
-            found_subdomains
-        });
-        handles.push(handle);
+        found_subdomains.extend(found_for_base);
     }
-
-    for subdomain in subdomains {
-        // let host = format!("{}.{}", subdomain, target);
-        let host = subdomain + "." + &target;
-        s.send(host).await.unwrap();
-    }
-    drop(s);
-
-    let handle = join_all(handles);
-    let awaited_handles = handle.await;
-    progress_send.send("finish").await.unwrap();
-
-    let found_subdomains: Vec<Subdomain> = awaited_handles.into_iter().map(|res| {
-        res.unwrap()
-    }).flatten().collect();
-
-    // let found_subdomains = found_subdomains.lock().unwrap();
 
     println!("######################");
     println!("### Found subdomains: {}", found_subdomains.len());
