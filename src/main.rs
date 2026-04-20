@@ -76,6 +76,22 @@ struct Args {
     no_crtsh: bool,
 }
 
+fn is_valid_hostname(hostname: &str) -> bool {
+    if hostname.is_empty() || hostname.len() > 253 {
+        return false;
+    }
+    if hostname.contains('@') || hostname.contains(' ') {
+        return false;
+    }
+    hostname.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
 async fn fetch_crtsh_hosts(target: &str) -> Vec<String> {
     let url = format!("https://crt.sh/?q={}&output=json", target);
     let client = reqwest::Client::new();
@@ -92,7 +108,10 @@ async fn fetch_crtsh_hosts(target: &str) -> Vec<String> {
                             if let Some(value) = field {
                                 for raw in value.lines() {
                                     let hostname = raw.trim().trim_start_matches("*.");
-                                    if hostname.ends_with(target) && hostname != target {
+                                    if hostname.ends_with(target)
+                                        && hostname != target
+                                        && is_valid_hostname(hostname)
+                                    {
                                         hostnames.insert(hostname.to_string());
                                     }
                                 }
