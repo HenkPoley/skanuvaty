@@ -64,6 +64,9 @@ struct Args {
 
     #[clap(short, long, help = "If we should output a lot of log items or not")]
     verbose: bool,
+
+    #[clap(long, help = "Print each found subdomain immediately as it is discovered.")]
+    output_found: bool,
 }
 
 async fn get_hostname_ips(client: &mut AsyncClient, hostname: &str) -> Option<Vec<IpAddr>> {
@@ -136,6 +139,7 @@ async fn main() {
     println!("### Subdomains File: {:?}", args.subdomains_file);
     println!("### Output File: {:?}", args.output_file);
     println!("### Verbose: {:?}", args.verbose);
+    println!("### Output found incrementally: {:?}", args.output_found);
     println!("######################");
 
     let target = args.target;
@@ -144,6 +148,7 @@ async fn main() {
     let subdomains_file = args.subdomains_file;
     let output_file = args.output_file;
     let verbose = args.verbose;
+    let output_found = args.output_found;
 
     let file_subdomains = fs::File::open(subdomains_file).expect("Couldn't read subdomains file");
     let reader = std::io::BufReader::new(file_subdomains);
@@ -217,6 +222,7 @@ async fn main() {
         let r = r.clone();
         let progress_send = progress_send.clone();
         let found_count_scan = Arc::clone(&found_count);
+        let output_found = output_found;
 
         let stream = UdpClientStream::<UdpSocket>::with_timeout(dns_resolver, timeout);
         let client = AsyncClient::connect(stream);
@@ -250,6 +256,9 @@ async fn main() {
                                         }
                                     }).collect()
                                 };
+                                if output_found {
+                                    println!("{}", subdomain.name);
+                                }
                                 // let mut found_subdomains = found_subdomains.lock().unwrap();
                                 found_subdomains.push(subdomain);
                                 // drop(found_subdomains);
